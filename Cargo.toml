@@ -1,0 +1,27 @@
+[package]
+name = "voleith-pq-recovery"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Experimental VOLE-in-the-head proofs of knowledge of a public key behind a hash: RIPEMD160(SHA256(pk)), SHA256(pk), or RIPEMD160 of the secret SHA256(pk)"
+publish = false
+
+[dependencies]
+aes = "0.9"
+blake3 = "1"
+rayon = "1"
+rand = "0.10"
+sha2 = "0.10"
+ripemd = "0.1"
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+[profile.dev]
+opt-level = 1
