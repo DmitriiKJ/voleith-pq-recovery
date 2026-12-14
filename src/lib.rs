@@ -1,5 +1,6 @@
 //! VOLE-in-the-head zero-knowledge proofs of knowledge of a secp256k1 public key behind a hash:
-//! `RIPEMD160(SHA256(pk)) = h`, `SHA256(pk) = h`, or `RIPEMD160(d) = h` for the digest `d` of the key.
+//! `RIPEMD160(SHA256(pk)) = h`, `SHA256(pk) = h`, or `RIPEMD160(d) = h` for the digest `d` of the key; and of
+//! knowledge of the private key behind it: `RIPEMD160(SHA256(x * G)) = h` ([`prove_privkey`]).
 //!
 //! Pipeline: one GGM tree -> tau all-but-one vector commitments -> VOLE q = v + u*Delta over
 //! GF(2^128) -> VOLE consistency check (universal hash) -> QuickSilver-style batched
@@ -27,6 +28,7 @@ pub mod backends;
 pub mod circuit;
 #[doc(hidden)]
 pub mod crt;
+pub mod ec;
 #[doc(hidden)]
 pub mod gf;
 mod proof;
@@ -62,7 +64,8 @@ pub struct Params {
     /// Most seeds an opening may reveal. The prover rejects a Delta whose opening needs more.
     /// Lower means smaller proofs and more hashing; at most `128 - w_grind`.
     pub t_open: usize,
-    /// Degree budget of the constraints, 2 to 10. The settings use 6; 10 gives smaller proofs.
+    /// Degree budget of the constraints, 2 to 24. The settings use 6; 10 gives smaller proofs, and the relation
+    /// on the private key gains up to 24.
     pub dmax: usize,
     /// FAEST v3's CRT construction: vector `i` works modulo its own irreducible and Delta is
     /// the CRT lift of the vectors' challenges. Needs enough irreducibles of the vector
@@ -116,7 +119,7 @@ impl Params {
     }
 
     /// Whether the parameters are supported: `w_grind <= 24`, `4 <= tau <= 128 - w_grind`,
-    /// `t_open <= 128 - w_grind`, `2 <= dmax <= 10`, and `crt` only
+    /// `t_open <= 128 - w_grind`, `2 <= dmax <= 24`, and `crt` only
     /// where [`Params::crt_supported`]. All give a 128-bit Delta.
     /// A `t_open` far below the typical opening makes proving slow.
     pub fn is_valid(&self) -> bool {
@@ -141,7 +144,8 @@ impl Params {
 /// [`Relation::Ripemd160`], a 32-byte preimage of it), and the proof is bound to `msg`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Statement {
-    /// The public hash, and with it the relation: `RIPEMD160(SHA256(pk))`, `SHA256(pk)`, or `RIPEMD160(d)` for a secret `d`.
+    /// The public hash, and with it the relation: `RIPEMD160(SHA256(pk))`, `SHA256(pk)`, `RIPEMD160(d)` for a
+    /// secret `d`, or `RIPEMD160(SHA256(x * G))` for a secret private key `x`.
     pub target: Target,
     /// The message the proof is bound to, typically the digest of a transaction.
     pub msg: [u8; 32],
@@ -310,6 +314,7 @@ fn constraint_sums<const N: usize>(p: &Params, w: &[bool], v: &[u128], r: Coeffs
 /// Fails for a key of the wrong length or prefix. Panics if `p` is not [valid](Params::is_valid).
 pub fn prove(p: &Params, relation: Relation, pk: &[u8], msg: &[u8; 32]) -> Result<(Statement, Proof), Error> {
     assert!(p.is_valid(), "unsupported parameters {p:?}");
+    assert!(relation != Relation::PrivKey, "a proof from the private key is made by prove_privkey");
     pubkey::check_format(pk)?;
     let target = Target::of(relation, pk);
     let (wit, len) = pubkey::witness_of(relation, pk);
@@ -317,6 +322,21 @@ pub fn prove(p: &Params, relation: Relation, pk: &[u8], msg: &[u8; 32]) -> Resul
     assert!(ok, "the circuit disagrees with the reference hashes");
     let st = Statement { target, msg: *msg, pk_len: len };
     Ok((st, prove_with(p, &wit, len, &target, msg, w, nc)))
+}
+
+/// Proves in zero knowledge that the prover knows a private key `sk` (big-endian) whose public key, serialized
+/// compressed or not, has the HASH160 of the statement's target, bound to `msg`: [`Relation::PrivKey`].
+///
+/// Fails for a private key that is zero or not below the group order, and for the negligible share of keys
+/// whose top 127 bits are all ones. Panics if `p` is not [valid](Params::is_valid).
+pub fn prove_privkey(p: &Params, sk: &[u8; 32], compressed: bool, msg: &[u8; 32]) -> Result<(Statement, Proof), Error> {
+    assert!(p.is_valid(), "unsupported parameters {p:?}");
+    let pk = ec::public_key(sk, compressed).ok_or(Error::BadPrivateKey)?;
+    let target = Target::PrivKey(pubkey::hash160(&pk));
+    let (w, nc, ok) = witness(p, sk, pk.len(), &target);
+    assert!(ok, "the circuit disagrees with the reference public key");
+    let st = Statement { target, msg: *msg, pk_len: pk.len() };
+    Ok((st, prove_with(p, sk, pk.len(), &target, msg, w, nc)))
 }
 
 /// Runs the prover on an arbitrary assignment of the committed bits, satisfying or not; `wit` and `len` are those
@@ -452,7 +472,13 @@ fn prove_with(p: &Params, pk: &[u8], len: usize, target: &Target, msg: &[u8; 32]
     let acc = if p.dmax <= 6 {
         constraint_sums::<7>(p, &w, &rows[lay.w0..lay.w0 + lay.l], r, pk, len, target)
     } else {
-        constraint_sums::<{ DMAX + 1 }>(p, &w, &rows[lay.w0..lay.w0 + lay.l], r, pk, len, target)
+        // Wires are polynomials of fixed size: the smallest that holds the degree budget.
+        let v = &rows[lay.w0..lay.w0 + lay.l];
+        match p.dmax {
+            7..=10 => constraint_sums::<11>(p, &w, v, r, pk, len, target),
+            11..=16 => constraint_sums::<17>(p, &w, v, r, pk, len, target),
+            _ => constraint_sums::<{ DMAX + 1 }>(p, &w, v, r, pk, len, target),
+        }
     };
     drop(rows);
     let a_tilde: Vec<F> = (0..p.dmax)

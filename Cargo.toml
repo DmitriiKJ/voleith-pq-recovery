@@ -13,6 +13,8 @@ rayon = "1"
 rand = "0.10"
 sha2 = "0.10"
 ripemd = "0.1"
+num-bigint = "0.4"
+k256 = { version = "0.13", default-features = false, features = ["arithmetic", "alloc"] }
 
 [[bin]]
 name = "bench"

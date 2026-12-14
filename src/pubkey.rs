@@ -1,4 +1,4 @@
-//! secp256k1 public keys as hash preimages: format checks and the out-of-circuit hashes.
+//! secp256k1 public keys as hash preimages: the relations, format checks and the out-of-circuit hashes.
 
 use ripemd::Ripemd160;
 use sha2::{Digest, Sha256};
@@ -21,6 +21,10 @@ pub enum Relation {
     /// `d` is the hash of a key: any 32-byte preimage satisfies it. It is unsafe wherever `SHA256(pk)` may
     /// become public, as it does with [`Relation::Sha256`].
     Ripemd160,
+    /// `RIPEMD160(SHA256(x * G))` for a secret private key `x`: the proof covers the scalar multiplication on
+    /// secp256k1 and both hashes, so knowing the public key is not enough to make it. The statement shows whether
+    /// the key behind the hash is serialized in 33 or 65 bytes.
+    PrivKey,
 }
 
 /// The public hash of a statement.
@@ -30,6 +34,8 @@ pub enum Target {
     Sha256([u8; 32]),
     /// The same 20-byte hash as [`Target::Hash160`], proved from the SHA-256 digest instead of the key.
     Ripemd160([u8; 20]),
+    /// The same 20-byte hash again, proved from the private key.
+    PrivKey([u8; 20]),
 }
 
 impl Target {
@@ -39,6 +45,7 @@ impl Target {
             Relation::Hash160 => Target::Hash160(hash160(pk)),
             Relation::Sha256 => Target::Sha256(sha256(pk)),
             Relation::Ripemd160 => Target::Ripemd160(hash160(pk)),
+            Relation::PrivKey => Target::PrivKey(hash160(pk)),
         }
     }
 
@@ -47,12 +54,13 @@ impl Target {
             Target::Hash160(_) => Relation::Hash160,
             Target::Sha256(_) => Relation::Sha256,
             Target::Ripemd160(_) => Relation::Ripemd160,
+            Target::PrivKey(_) => Relation::PrivKey,
         }
     }
 
     pub fn bytes(&self) -> &[u8] {
         match self {
-            Target::Hash160(h) | Target::Ripemd160(h) => h,
+            Target::Hash160(h) | Target::Ripemd160(h) | Target::PrivKey(h) => h,
             Target::Sha256(h) => h,
         }
     }
@@ -60,7 +68,7 @@ impl Target {
     /// The 20-byte hash that the output carries: the target itself, or RIPEMD-160 of it.
     pub fn hash160(&self) -> [u8; 20] {
         match self {
-            Target::Hash160(h) | Target::Ripemd160(h) => *h,
+            Target::Hash160(h) | Target::Ripemd160(h) | Target::PrivKey(h) => *h,
             Target::Sha256(d) => Ripemd160::digest(d).into(),
         }
     }
@@ -72,6 +80,9 @@ pub enum Error {
     BadLength(usize),
     /// The first byte is not 02 or 03 (33 bytes) or 04 (65 bytes).
     BadPrefix(u8),
+    /// The private key is zero, not below the group order, or one of the few just below it that the circuit
+    /// leaves out (the top 127 bits all ones).
+    BadPrivateKey,
 }
 
 impl std::fmt::Display for Error {
@@ -79,6 +90,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::BadLength(n) => write!(f, "public key has length {n}, expected 33 or 65"),
             Error::BadPrefix(b) => write!(f, "public key starts with {b:#04x}, expected 02 or 03 (33 bytes) or 04 (65 bytes)"),
+            Error::BadPrivateKey => write!(f, "private key out of range"),
         }
     }
 }
@@ -95,6 +107,7 @@ pub fn is_valid_len(len: usize) -> bool {
 pub fn witness_of(relation: Relation, pk: &[u8]) -> (Vec<u8>, usize) {
     match relation {
         Relation::Ripemd160 => (sha256(pk).to_vec(), 0),
+        Relation::PrivKey => panic!("the witness of Relation::PrivKey is the private key, which the public key does not give"),
         _ => (pk.to_vec(), pk.len()),
     }
 }

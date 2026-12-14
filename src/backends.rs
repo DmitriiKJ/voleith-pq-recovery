@@ -2,8 +2,9 @@
 use crate::circuit::Core;
 use crate::gf::F;
 
-/// Largest supported degree budget. The defaults use 6; 10 gives smaller proofs.
-pub const DMAX: usize = 10;
+/// Largest supported degree budget. The defaults use 6; 10 gives smaller proofs for the hashes, and the
+/// multiplications of the relation on the private key gain up to 24.
+pub const DMAX: usize = 24;
 
 /// Pass 1: degrees and plain values; collects the committed witness bits.
 pub struct WitnessCore {

@@ -1,4 +1,5 @@
-//! Completeness, binding and soundness checks of the VOLE-in-the-head prover, for the three relations and both key lengths.
+//! Completeness, binding and soundness checks of the VOLE-in-the-head prover, for the three relations on the public
+//! key and both key lengths. The relation on the private key is in `privkey.rs`.
 
 use voleith_pq_recovery::circuit::{pubkey_relation, Core, Ctx};
 use voleith_pq_recovery::pubkey::{hash160, sha256, test_pubkey, witness_of, GENERATOR, GENERATOR_UNCOMPRESSED};
@@ -12,7 +13,7 @@ const RELATIONS: [Relation; 3] = [Relation::Hash160, Relation::Sha256, Relation:
 fn flip(st: &Statement, j: usize) -> Statement {
     let mut s = *st;
     match &mut s.target {
-        Target::Hash160(h) | Target::Ripemd160(h) => h[j / 8 % 20] ^= 1 << (j % 8),
+        Target::Hash160(h) | Target::Ripemd160(h) | Target::PrivKey(h) => h[j / 8 % 20] ^= 1 << (j % 8),
         Target::Sha256(h) => h[j / 8 % 32] ^= 1 << (j % 8),
     }
     s
@@ -336,7 +337,8 @@ fn parameter_selection() {
     // Invalid parameters never verify.
     let (st, pf) = prove(&Params::FAST, Relation::Sha256, PK, &[0; 32]).unwrap();
     assert!(!verify(&Params { dmax: 7, ..Params::FAST }, &st, &pf));
-    assert!(!Params { dmax: 11, ..Params::FAST }.is_valid());
+    assert!(Params { dmax: 24, ..Params::FAST }.is_valid());
+    assert!(!Params { dmax: 25, ..Params::FAST }.is_valid());
     assert!(Proof::from_bytes(&Params { tau: 1, ..Params::FAST }, &st, &pf.to_bytes()).is_none());
     assert!(!verify(&Params { w_grind: 7, ..Params::FAST }, &st, &pf), "accepted under other grinding");
     assert!(!Params { tau: 121, w_grind: 8, ..Params::FAST }.is_valid());

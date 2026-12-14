@@ -1,4 +1,5 @@
 //! SHA-256 and RIPEMD-160 of the public key, written once over an abstract "constraint backend".
+//! The public key is the witness, or the output of the scalar multiplication of [`crate::ec`].
 //!
 //! Every wire is either a public constant or a polynomial of some degree in the committed
 //! bits. XOR is free, AND multiplies degrees. A wire is *committed* (becomes a fresh
@@ -620,6 +621,12 @@ fn ripemd160<C: Core>(ctx: &mut Ctx<C>, digest: &[Word<C::P>; 8], h160: &[u8; 20
 /// For [`Target::Ripemd160`], `wit` is the 32-byte SHA-256 digest of the key and `len` is zero.
 pub fn pubkey_relation<C: Core>(ctx: &mut Ctx<C>, wit: &[u8], len: usize, target: &Target) {
     assert!(crate::pubkey::is_valid_statement_len(target.relation(), len));
+    if let Target::PrivKey(h) = target {
+        let bits = crate::ec::public_key_bits(ctx, wit, len);
+        let digest = sha256(ctx, bits, None);
+        ripemd160(ctx, &digest, h);
+        return;
+    }
     let n = if len == 0 { 32 } else { len };
     let mut bits: Vec<Bit<C::P>> = Vec::with_capacity(8 * n);
     for j in 0..n {
@@ -648,6 +655,7 @@ pub fn pubkey_relation<C: Core>(ctx: &mut Ctx<C>, wit: &[u8], len: usize, target
             let digest: [Word<C::P>; 8] = std::array::from_fn(|j| std::array::from_fn(|i| bits[32 * j + 31 - i].clone()));
             ripemd160(ctx, &digest, h);
         }
+        Target::PrivKey(_) => unreachable!(),
     }
 }
 
