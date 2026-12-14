@@ -14,7 +14,9 @@ fn flip(st: &Statement, j: usize) -> Statement {
     let mut s = *st;
     match &mut s.target {
         Target::Hash160(h) | Target::Ripemd160(h) | Target::PrivKey(h) => h[j / 8 % 20] ^= 1 << (j % 8),
-        Target::Sha256(h) => h[j / 8 % 32] ^= 1 << (j % 8),
+        Target::Sha256(h) | Target::MasterDigest(h) => h[j / 8 % 32] ^= 1 << (j % 8),
+        Target::Bip32(k) | Target::Bip32Midstate(k) => k[j / 8 % 68] ^= 1 << (j % 8),
+        Target::Bip32Hardened(k) | Target::Bip32HardenedMidstate(k) => k[j / 8 % 36] ^= 1 << (j % 8),
     }
     s
 }

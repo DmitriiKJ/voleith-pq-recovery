@@ -39,18 +39,21 @@ pub enum Bit<P> {
 pub type Word<P> = [Bit<P>; 32];
 
 /// What a sum is made to equal.
-pub enum Out<'a, P> {
+pub enum Out<'a, P, const N: usize = 32> {
     /// Fresh committed bits.
     Commit,
-    /// A public constant.
-    Const(u32),
+    /// A public constant (its low `N` bits).
+    Const(u64),
     /// A word that is already there; its bits may have any degree within the budget.
-    Word(&'a Word<P>),
+    Word(&'a [Bit<P>; N]),
 }
-impl<P> Clone for Out<'_, P> {
+impl<P, const N: usize> Clone for Out<'_, P, N> {
     fn clone(&self) -> Self { *self }
 }
-impl<P> Copy for Out<'_, P> {}
+impl<P, const N: usize> Copy for Out<'_, P, N> {}
+
+/// A word of 64 bits, least significant first, for SHA-512.
+pub type Word64<P> = [Bit<P>; 64];
 
 /// A carry-save tree for one column of a multi-operand sum, the same in every column.
 ///
@@ -136,7 +139,11 @@ impl<C: Core> Ctx<C> {
     pub fn word_const(&self, v: u32) -> Word<C::P> {
         std::array::from_fn(|i| Bit::C((v >> i) & 1 == 1))
     }
-    pub fn lower_word(&mut self, w: &Word<C::P>) -> Word<C::P> {
+    /// The low `N` bits of `v` as constants.
+    pub fn wide_const<const N: usize>(&self, v: u64) -> [Bit<C::P>; N] {
+        std::array::from_fn(|i| Bit::C(i < 64 && (v >> i) & 1 == 1))
+    }
+    pub fn lower_word<const N: usize>(&mut self, w: &[Bit<C::P>; N]) -> [Bit<C::P>; N] {
         std::array::from_fn(|i| self.lower(&w[i]))
     }
     pub fn not(&mut self, a: &Bit<C::P>) -> Bit<C::P> {
@@ -159,14 +166,14 @@ impl<C: Core> Ctx<C> {
     fn rol(w: &Word<C::P>, n: usize) -> Word<C::P> {
         std::array::from_fn(|i| w[(i + 32 - n) % 32].clone())
     }
-    fn word_deg(&self, w: &Word<C::P>) -> u8 {
+    fn word_deg<const N: usize>(&self, w: &[Bit<C::P>; N]) -> u8 {
         w.iter().map(|b| self.deg(b)).max().unwrap() as u8
     }
     /// `rotr(x, r[0]) ^ rotr(x, r[1]) ^ rotr(x, r[2])`; with `shift`, the last one is `x >> r[2]`.
-    fn sigma(&mut self, x: &Word<C::P>, r: [usize; 3], shift: bool) -> Word<C::P> {
+    pub(crate) fn sigma<const N: usize>(&mut self, x: &[Bit<C::P>; N], r: [usize; 3], shift: bool) -> [Bit<C::P>; N] {
         std::array::from_fn(|i| {
-            let t = self.xor(&x[(i + r[0]) % 32], &x[(i + r[1]) % 32]);
-            if shift && i + r[2] >= 32 { t } else { self.xor(&t, &x[(i + r[2]) % 32]) }
+            let t = self.xor(&x[(i + r[0]) % N], &x[(i + r[1]) % N]);
+            if shift && i + r[2] >= N { t } else { self.xor(&t, &x[(i + r[2]) % N]) }
         })
     }
 
@@ -226,12 +233,12 @@ impl<C: Core> Ctx<C> {
         found
     }
 
-    /// Sum of `ops` (plus one if `cin`) mod 2^32 as one carry-save tree.
+    /// Sum of `ops` (plus one if `cin`) mod 2^N as one carry-save tree.
     ///
     /// Output bit `z` is the XOR of its column: a bit of `out`, or else a committed bit. As `z = x ^ y ^ w`
     /// is then a constraint, the last carry of a column is taken as `(x ^ y)(z ^ x) ^ y`, which leaves out
     /// the bit `w` of highest degree.
-    fn sum_direct(&mut self, ops: &[&Word<C::P>], cin: bool, out_word: Out<C::P>, plan: &Plan) -> Word<C::P> {
+    fn sum_direct<const N: usize>(&mut self, ops: &[&[Bit<C::P>; N]], cin: bool, out_word: Out<C::P, N>, plan: &Plan) -> [Bit<C::P>; N] {
         let n = ops.len();
         // Bits of the column beyond the operands: the carries from below, then the sum bits.
         let mut own: Vec<Bit<C::P>> = Vec::with_capacity(2 * n);
@@ -240,13 +247,13 @@ impl<C: Core> Ctx<C> {
             own[n - 2] = Bit::C(true);
         }
         let mut carries: Vec<Bit<C::P>> = Vec::with_capacity(n);
-        let mut out: Vec<Bit<C::P>> = Vec::with_capacity(32);
-        for i in 0..32 {
+        let mut out: Vec<Bit<C::P>> = Vec::with_capacity(N);
+        for i in 0..N {
             for f in &plan.fas {
                 let [x, y, w] = f.map(|j| if (j as usize) < n { &ops[j as usize][i] } else { &own[j as usize - n] });
                 let xy = self.xor(x, y);
                 let s = self.xor(&xy, w);
-                if i < 31 {
+                if i < N - 1 {
                     let c = self.carry([x, y, w]);
                     carries.push(c);
                 }
@@ -257,7 +264,7 @@ impl<C: Core> Ctx<C> {
             let xy = self.xor(x, y);
             let s = self.xor(&xy, w);
             let z = self.settle(&s, out_word, i);
-            if i < 31 {
+            if i < N - 1 {
                 let c = if self.deg(&z).max(self.deg(x)) < self.deg(w) {
                     let zx = self.xor(&z, x);
                     let m = self.and(&xy, &zx);
@@ -275,7 +282,7 @@ impl<C: Core> Ctx<C> {
     }
 
     /// Bit `i` of a sum whose column XORs to `s`: committed, or checked against `out` and replaced by it.
-    fn settle(&mut self, s: &Bit<C::P>, out: Out<C::P>, i: usize) -> Bit<C::P> {
+    fn settle<const N: usize>(&mut self, s: &Bit<C::P>, out: Out<C::P, N>, i: usize) -> Bit<C::P> {
         match out {
             Out::Commit => self.lower(s),
             Out::Const(v) => {
@@ -291,26 +298,29 @@ impl<C: Core> Ctx<C> {
         }
     }
 
-    /// Sum of `ops` (plus one if `cin`) mod 2^32: as committed bits, or checked against `out`, which it returns.
+    /// Sum of `ops` (plus one if `cin`) mod 2^N, for words of 32 or 64 bits: as committed bits, or checked against
+    /// `out`, which it returns.
     ///
     /// Constant words are folded. The words go into one carry-save tree if it stays within the degree budget.
     /// Otherwise those of lowest degree that fit are summed and committed, and the rest is added to that.
-    pub fn sum(&mut self, ops: &[&Word<C::P>], mut cin: bool, out: Out<C::P>) -> Word<C::P> {
-        let wdeg = |c: &Self, w: &Word<C::P>| c.word_deg(w);
+    pub fn sum<const N: usize>(&mut self, ops: &[&[Bit<C::P>; N]], mut cin: bool, out: Out<C::P, N>) -> [Bit<C::P>; N] {
+        assert!(N == 32 || N == 64);
+        let mask = u64::MAX >> (64 - N);
+        let wdeg = |c: &Self, w: &[Bit<C::P>; N]| c.word_deg(w);
         let dz = match out {
             Out::Commit => 1,
             Out::Const(_) => 0,
             Out::Word(t) => self.word_deg(t),
         };
         assert!(dz as usize <= self.dmax);
-        let mut k = 0u32;
+        let mut k = 0u64;
         // Words made here: partial sums and lowered words. `vars` points into `ops` or, from `ops.len()` on, into `made`.
-        let mut made: Vec<Word<C::P>> = Vec::new();
+        let mut made: Vec<[Bit<C::P>; N]> = Vec::new();
         let mut vars: Vec<(u8, usize)> = Vec::new();
         for (j, op) in ops.iter().enumerate() {
             let d = wdeg(self, op);
             if d == 0 {
-                k = k.wrapping_add(op.iter().enumerate().fold(0, |a, (i, b)| a | (matches!(b, Bit::C(true)) as u32) << i));
+                k = k.wrapping_add(op.iter().enumerate().fold(0, |a, (i, b)| a | (matches!(b, Bit::C(true)) as u64) << i)) & mask;
             } else {
                 vars.push((d, j));
             }
@@ -318,12 +328,12 @@ impl<C: Core> Ctx<C> {
         loop {
             // The carry-in needs a carry slot, which two words give.
             if cin && vars.len() + (k != 0) as usize <= 1 {
-                (k, cin) = (k.wrapping_add(1), false);
+                (k, cin) = (k.wrapping_add(1) & mask, false);
             }
             vars.sort_by_key(|v| v.0);
-            let kw = self.word_const(k);
+            let kw: [Bit<C::P>; N] = self.wide_const(k);
             let has_k = k != 0 || vars.is_empty();
-            let mut words: Vec<&Word<C::P>> = Vec::with_capacity(vars.len() + 1);
+            let mut words: Vec<&[Bit<C::P>; N]> = Vec::with_capacity(vars.len() + 1);
             let mut degs: Vec<u8> = Vec::with_capacity(vars.len() + 1);
             if has_k {
                 words.push(&kw);
@@ -432,7 +442,7 @@ fn sha256_rounds<C: Core>(ctx: &mut Ctx<C>, st: &[Word<C::P>; 8], block: &[Bit<C
     let mut w: Vec<Word<C::P>> = (0..16).map(|t| std::array::from_fn(|i| block[32 * t + 31 - i].clone())).collect();
     // a_64..a_61 = fin[0..4], e_64..e_61 = fin[4..8].
     let known = |t: usize, at: usize| match fin {
-        Some(h) if t >= 61 => Out::Const(h[at + 64 - t]),
+        Some(h) if t >= 61 => Out::Const(h[at + 64 - t] as u64),
         _ => Out::Commit,
     };
     let mut st = st.clone();
@@ -494,7 +504,7 @@ fn sha256<C: Core>(ctx: &mut Ctx<C>, mut bits: Vec<Bit<C::P>>, known: Option<&[u
                 let st = sha256_rounds(ctx, &h, block, None);
                 h = std::array::from_fn(|j| {
                     let out = match known {
-                        Some(d) if b == n - 1 => Out::Const(d[j]),
+                        Some(d) if b == n - 1 => Out::Const(d[j] as u64),
                         _ => Out::Commit,
                     };
                     ctx.sum(&[&h[j], &st[j]], false, out)
@@ -610,7 +620,7 @@ fn ripemd160<C: Core>(ctx: &mut Ctx<C>, digest: &[Word<C::P>; 8], h160: &[u8; 20
     for j in 0..5 {
         let iv = ctx.word_const(RMD_IV[(j + 1) % 5]);
         let want = u32::from_le_bytes(h160[4 * j..4 * j + 4].try_into().unwrap());
-        ctx.sum(&[&iv, &lines[0][(j + 2) % 5], &lines[1][(j + 3) % 5]], false, Out::Const(want));
+        ctx.sum(&[&iv, &lines[0][(j + 2) % 5], &lines[1][(j + 3) % 5]], false, Out::Const(want as u64));
     }
 }
 
@@ -621,6 +631,18 @@ fn ripemd160<C: Core>(ctx: &mut Ctx<C>, digest: &[Word<C::P>; 8], h160: &[u8; 20
 /// For [`Target::Ripemd160`], `wit` is the 32-byte SHA-256 digest of the key and `len` is zero.
 pub fn pubkey_relation<C: Core>(ctx: &mut Ctx<C>, wit: &[u8], len: usize, target: &Target) {
     assert!(crate::pubkey::is_valid_statement_len(target.relation(), len));
+    if let Some(key) = crate::bip32::ChildKey::of(target) {
+        crate::bip32::relation(ctx, wit, &key, target.relation() == crate::pubkey::Relation::Bip32Midstate);
+        return;
+    }
+    if let Some(key) = crate::bip32::HardenedKey::of(target) {
+        crate::bip32::hardened_relation(ctx, wit, &key, target.relation() == crate::pubkey::Relation::Bip32HardenedMidstate);
+        return;
+    }
+    if let Target::MasterDigest(k) = target {
+        crate::bip32::master_relation(ctx, wit, k);
+        return;
+    }
     if let Target::PrivKey(h) = target {
         let bits = crate::ec::public_key_bits(ctx, wit, len);
         let digest = sha256(ctx, bits, None);
@@ -655,7 +677,7 @@ pub fn pubkey_relation<C: Core>(ctx: &mut Ctx<C>, wit: &[u8], len: usize, target
             let digest: [Word<C::P>; 8] = std::array::from_fn(|j| std::array::from_fn(|i| bits[32 * j + 31 - i].clone()));
             ripemd160(ctx, &digest, h);
         }
-        Target::PrivKey(_) => unreachable!(),
+        _ => unreachable!(),
     }
 }
 
@@ -737,11 +759,11 @@ mod tests {
                         assert!(ctx.core.ok);
                     }
                     1 => {
-                        ctx.sum(&refs, cin, Out::Const(total));
+                        ctx.sum(&refs, cin, Out::Const(total as u64));
                         assert!(ctx.core.ok);
                     }
                     _ => {
-                        ctx.sum(&refs, cin, Out::Const(total ^ 1 << (rnd() % 32)));
+                        ctx.sum(&refs, cin, Out::Const((total ^ 1 << (rnd() % 32)) as u64));
                         assert!(!ctx.core.ok, "dmax {dmax}: a wrong sum passed");
                     }
                 }

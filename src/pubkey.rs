@@ -25,6 +25,22 @@ pub enum Relation {
     /// secp256k1 and both hashes, so knowing the public key is not enough to make it. The statement shows whether
     /// the key behind the hash is serialized in 33 or 65 bytes.
     PrivKey,
+    /// The last hop of a BIP32 derivation, for an output whose public key is known: the statement shows the
+    /// private keys of the output and of its parent, and the proof covers HMAC-SHA512 under the parent's secret
+    /// chain code. See [`crate::bip32`].
+    Bip32,
+    /// The same with the two chaining values of HMAC-SHA512 after its key blocks as the secret: half the circuit,
+    /// for a stronger assumption on SHA-512.
+    Bip32Midstate,
+    /// A hardened last hop with the parent's private key kept secret too: the statement shows only the child's
+    /// private key and the index.
+    Bip32Hardened,
+    /// The same with the HMAC midstates as the secret in place of the chain code.
+    Bip32HardenedMidstate,
+    /// An experiment, not an approach: the first step of BIP32, from the seed to the master key, with the inner
+    /// digest of its HMAC as the secret. The key of that HMAC is the constant "Bitcoin seed", so one compression
+    /// of SHA-512 is the whole circuit. The statement shows the master private key. See [`crate::bip32`].
+    MasterDigest,
 }
 
 /// The public hash of a statement.
@@ -36,6 +52,15 @@ pub enum Target {
     Ripemd160([u8; 20]),
     /// The same 20-byte hash again, proved from the private key.
     PrivKey([u8; 20]),
+    /// The keys of a derivation, as [`crate::bip32::ChildKey::to_bytes`] writes them: the child's private key, the
+    /// parent's, and the index.
+    Bip32([u8; 68]),
+    Bip32Midstate([u8; 68]),
+    /// The child's private key and the hardened index, as [`crate::bip32::HardenedKey::to_bytes`] writes them.
+    Bip32Hardened([u8; 36]),
+    Bip32HardenedMidstate([u8; 36]),
+    /// The master private key.
+    MasterDigest([u8; 32]),
 }
 
 impl Target {
@@ -46,6 +71,11 @@ impl Target {
             Relation::Sha256 => Target::Sha256(sha256(pk)),
             Relation::Ripemd160 => Target::Ripemd160(hash160(pk)),
             Relation::PrivKey => Target::PrivKey(hash160(pk)),
+            Relation::Bip32
+            | Relation::Bip32Midstate
+            | Relation::Bip32Hardened
+            | Relation::Bip32HardenedMidstate
+            | Relation::MasterDigest => panic!("the statement of {relation:?} is made of private keys: see bip32::ChildKey"),
         }
     }
 
@@ -55,13 +85,20 @@ impl Target {
             Target::Sha256(_) => Relation::Sha256,
             Target::Ripemd160(_) => Relation::Ripemd160,
             Target::PrivKey(_) => Relation::PrivKey,
+            Target::Bip32(_) => Relation::Bip32,
+            Target::Bip32Midstate(_) => Relation::Bip32Midstate,
+            Target::Bip32Hardened(_) => Relation::Bip32Hardened,
+            Target::Bip32HardenedMidstate(_) => Relation::Bip32HardenedMidstate,
+            Target::MasterDigest(_) => Relation::MasterDigest,
         }
     }
 
     pub fn bytes(&self) -> &[u8] {
         match self {
             Target::Hash160(h) | Target::Ripemd160(h) | Target::PrivKey(h) => h,
-            Target::Sha256(h) => h,
+            Target::Sha256(h) | Target::MasterDigest(h) => h,
+            Target::Bip32(k) | Target::Bip32Midstate(k) => k,
+            Target::Bip32Hardened(k) | Target::Bip32HardenedMidstate(k) => k,
         }
     }
 
@@ -70,6 +107,14 @@ impl Target {
         match self {
             Target::Hash160(h) | Target::Ripemd160(h) | Target::PrivKey(h) => *h,
             Target::Sha256(d) => Ripemd160::digest(d).into(),
+            // Of the compressed key; `ChildKey::public_key` gives the other form. Zeros for keys that are not valid.
+            Target::Bip32(_) | Target::Bip32Midstate(_) => {
+                crate::bip32::ChildKey::of(self).and_then(|k| k.public_key(true)).map_or([0; 20], |pk| hash160(&pk))
+            }
+            Target::Bip32Hardened(_) | Target::Bip32HardenedMidstate(_) => {
+                crate::bip32::HardenedKey::of(self).and_then(|k| k.public_key(true)).map_or([0; 20], |pk| hash160(&pk))
+            }
+            Target::MasterDigest(k) => crate::bip32::public_key(k, true).map_or([0; 20], |pk| hash160(&pk)),
         }
     }
 }
@@ -83,6 +128,8 @@ pub enum Error {
     /// The private key is zero, not below the group order, or one of the few just below it that the circuit
     /// leaves out (the top 127 bits all ones).
     BadPrivateKey,
+    /// The relation is for hardened indices and the index is not one.
+    NotHardened,
 }
 
 impl std::fmt::Display for Error {
@@ -91,6 +138,7 @@ impl std::fmt::Display for Error {
             Error::BadLength(n) => write!(f, "public key has length {n}, expected 33 or 65"),
             Error::BadPrefix(b) => write!(f, "public key starts with {b:#04x}, expected 02 or 03 (33 bytes) or 04 (65 bytes)"),
             Error::BadPrivateKey => write!(f, "private key out of range"),
+            Error::NotHardened => write!(f, "the index is not hardened"),
         }
     }
 }
@@ -107,6 +155,11 @@ pub fn is_valid_len(len: usize) -> bool {
 pub fn witness_of(relation: Relation, pk: &[u8]) -> (Vec<u8>, usize) {
     match relation {
         Relation::Ripemd160 => (sha256(pk).to_vec(), 0),
+        Relation::Bip32
+        | Relation::Bip32Midstate
+        | Relation::Bip32Hardened
+        | Relation::Bip32HardenedMidstate
+        | Relation::MasterDigest => panic!("the witness of {relation:?} is the chain code or a digest: see bip32"),
         Relation::PrivKey => panic!("the witness of Relation::PrivKey is the private key, which the public key does not give"),
         _ => (pk.to_vec(), pk.len()),
     }
@@ -115,9 +168,18 @@ pub fn witness_of(relation: Relation, pk: &[u8]) -> (Vec<u8>, usize) {
 /// Whether `len` is a length that a statement of `relation` may show.
 pub fn is_valid_statement_len(relation: Relation, len: usize) -> bool {
     match relation {
-        Relation::Ripemd160 => len == 0,
-        _ => is_valid_len(len),
+        Relation::Sha256 | Relation::Hash160 | Relation::PrivKey => is_valid_len(len),
+        _ => len == 0,
     }
+}
+
+/// Whether a statement is well formed: its length fits the relation and, for the relations on a derived key, the
+/// keys are valid.
+pub fn is_valid_statement(target: &Target, len: usize) -> bool {
+    is_valid_statement_len(target.relation(), len)
+        && crate::bip32::ChildKey::of(target).is_none_or(|k| k.hmac_inputs().is_some())
+        && crate::bip32::HardenedKey::of(target).is_none_or(|k| k.is_valid())
+        && !matches!(target, Target::MasterDigest(k) if !crate::bip32::is_valid_key(k))
 }
 
 /// Checks the length and the prefix byte of a serialized public key. It does not check that the point is on the

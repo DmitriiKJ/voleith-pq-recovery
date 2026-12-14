@@ -42,7 +42,7 @@ fn prime() -> BigUint {
     (BigUint::from(1u8) << 256) - K_FOLD
 }
 
-fn order() -> BigUint {
+pub(crate) fn order() -> BigUint {
     BigUint::parse_bytes(b"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", 16).unwrap()
 }
 
@@ -249,7 +249,7 @@ fn tree_degree(degs: &[usize]) -> usize {
 /// Every column is reduced to two bits `a`, `b` by full adders. The last adder commits nothing: its carry into
 /// column `i` can only be `e_i = out_i ^ a_i ^ b_i`, so the constraints are `e_0 = 0` and
 /// `maj(a_i, b_i, e_i) = e_(i+1)`, of degree `deg a + deg b`.
-fn wide_sum<C: Core>(ctx: &mut Ctx<C>, ops: &[(usize, &[Bit<C::P>])], lo: usize, out: &[Bit<C::P>]) {
+pub(crate) fn wide_sum<C: Core>(ctx: &mut Ctx<C>, ops: &[(usize, &[Bit<C::P>])], lo: usize, out: &[Bit<C::P>]) {
     let w = out.len();
     let mut cols: Vec<Vec<Bit<C::P>>> = vec![Vec::new(); w + 1];
     for (s, bits) in ops {

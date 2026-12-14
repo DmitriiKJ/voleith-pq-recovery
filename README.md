@@ -1,6 +1,6 @@
 # voleith-pq-recovery
 
-An experimental VOLE-in-the-head prover for hash-protected Bitcoin outputs: a proof of knowledge of the public key behind a P2PKH or P2WPKH hash, or of its private key.
+An experimental VOLE-in-the-head prover for Bitcoin outputs after elliptic-curve signatures are broken: a proof of knowledge of the public key behind a P2PKH or P2WPKH hash, or of its private key, and for keys that are already public a proof of how the wallet derived them.
 
 Once elliptic-curve signatures are broken, a public key that was never published is the last secret of such an output. Whoever knows `pk` with `RIPEMD160(SHA256(pk)) = h` can spend it without showing `pk`, by proving that knowledge in zero knowledge and binding the proof to a 32-byte message `msg` (e.g. the transaction digest). The proofs use hashes only. This crate has three such proofs, and a fourth that starts from the private key:
 
@@ -14,6 +14,17 @@ Once elliptic-curve signatures are broken, a public key that was never published
 The second one reveals the intermediate digest `d` and leaves RIPEMD-160 to the nodes, so its proof is about 40% smaller. The third one keeps `d` as the secret and proves RIPEMD-160 only: its proof is as small as the second, reveals nothing and does not depend on the form of the key. It proves less, though: knowledge of a 32-byte preimage of `h`, not of a key. **The second and the third must not both be accepted for the same outputs**: a spend with the second publishes `d`, which is all the third asks for. See the caveats.
 
 The fourth one is a different statement: knowledge of the private key `x`, with the scalar multiplication inside the circuit. Knowing the public key is then not enough to spend, and the proof shows that the key behind the hash is a real point. It protects nothing more against an attacker who can take discrete logarithms, and it is the expensive one: about 265 KiB at its smallest fast setting, against 8 to 22 KiB for the others.
+
+**When the public key is already known**, none of the four helps: its private key is then everyone's. What an attacker still lacks is the wallet's secret above the key. BIP32 derives a key from its parent as `child = parent + I_L mod n` with `I = HMAC-SHA512(chain code, data)`, where `data` holds the parent's public key (or, hardened, its private key) and the index. The fifth proof is of that last hop:
+
+| Relation | Public | Secret | The proof covers | Whoever checks it also |
+|---|---|---|---|---|
+| `Relation::Bip32` | the private keys `child` and `parent`, the index | the parent's chain code | HMAC-SHA512, four compressions | computes `child * G` and compares it with the output; computes `data` and `I_L = child - parent` |
+| `Relation::Bip32Midstate` | the same | the two SHA-512 chaining values after HMAC's key blocks | the other two compressions | the same |
+| `Relation::Bip32Hardened` | the private key `child`, the hardened index | the parent's chain code and private key | HMAC-SHA512 and `I_L + parent = child` | computes `child * G` and compares it with the output |
+| `Relation::Bip32HardenedMidstate` | the same | the two chaining values and the parent's private key | two compressions and the addition | the same |
+
+The curve arithmetic is all on public values, so the nodes do it and the circuit is HMAC-SHA512 alone: 25 to 66 KiB. The statement shows two private keys. In this threat model that gives away nothing: `child` follows from the public key of the output, and `parent` from its public key, which must be shown because it is hashed. The chain code never appears, and other keys of the same parent stay as safe as they were. For a hardened index the parent's key is itself what is hashed, so the last two relations keep it secret. **[BIP32.md](BIP32.md) says what each of the six shows, what it assumes about the wallet, and why none of them may be used while such keys still spend by signature.**
 
 All of them follow FAEST: VOLE-in-the-head with QuickSilver-style constraints. The prover is the one of [voleith-minikey](https://github.com/BlockstreamResearch/voleith-minikey) with another circuit.
 
@@ -48,6 +59,15 @@ let p24 = Params { dmax: 24, ..Params::with_tau(7).unwrap() };
 let (statement, proof) = voleith_pq_recovery::prove_privkey(&p24, &sk, true, &msg)?;
 assert!(verify(&p24, &statement, &proof));
 
+// For a key that is already public: the last hop of its BIP32 derivation.
+// The secret is the parent's chain code; the statement shows the child's and the parent's private keys.
+let (parent, chain_code) = ([0x22; 32], [0x33; 32]);
+let (statement, proof) = voleith_pq_recovery::prove_bip32(&p, Relation::Bip32Midstate, &parent, &chain_code, 0, &msg)?;
+assert!(verify(&p, &statement, &proof));
+// A node takes the child's private key from the statement and compares its public key with the output.
+let key = voleith_pq_recovery::bip32::ChildKey::of(&statement.target).unwrap();
+let pk = key.public_key(true).unwrap();
+
 // Proofs serialise to a fixed length set by the parameters and the statement.
 let bytes = proof.to_bytes();
 let proof = Proof::from_bytes(&p, &statement, &bytes).expect("well-formed");
@@ -59,6 +79,8 @@ assert!(verify(&p, &statement, &proof));
 - **The key.** `pk` is a serialized secp256k1 public key: 33 bytes with prefix `02` or `03`, or 65 bytes with prefix `04`. The length is public. The prefix is part of the relation: its fixed bits are constants of the circuit, so a preimage of another form proves nothing. The circuit does not check that the bytes are a point of the curve.
 - **The digest as the secret.** With `Relation::Ripemd160` the witness is the 32 bytes of `SHA256(pk)`, with no constraint on them. The statement shows neither the length nor the prefix of the key (`pk_len` is zero).
 - **The private key as the secret.** With `Relation::PrivKey` the witness is the scalar `x`, and the circuit computes the public key `x * G`, serializes it in the public form (33 or 65 bytes) and hashes it. The scalar is below the group order, so it is the only witness of its key; the coordinates are reduced modulo the field prime, so the key has one serialization.
+- **A hardened derived key.** With `Relation::Bip32Hardened` and `Relation::Bip32HardenedMidstate` the statement is the private key of the output and the index, which must be hardened. The witness is the chain code or the chaining values, followed by the parent's private key.
+- **A derived key.** With `Relation::Bip32` and `Relation::Bip32Midstate` the statement is the private key of the output, the private key of its parent and the index (`pk_len` is zero). From them the verifier computes the 37-byte HMAC input and `I_L = child - parent mod n`; a statement whose keys are zero, not below the group order or equal is rejected. The witness is the 32-byte chain code, or the 128 bytes of the two chaining values.
 - **One or two blocks.** A 33-byte key fills one SHA-256 block and a 65-byte key two. The 32-byte digest fills one RIPEMD-160 block.
 - **Binding.** The parameters, the relation, the hash, `msg` and the key length go into the Fiat-Shamir transcript, so a proof verifies for nothing else.
 
@@ -89,6 +111,26 @@ A step costs `32 + 31 / g` bits: 43 on average at `dmax = 6` and 36 at `dmax = 1
 The count depends on the statement, never on the secret: at degree 2 the constants of a public `SHA256(pk)` fold a few products in the last rounds. The counts are those of the key `GENERATOR`.
 
 One RIPEMD-160 block costs about as much as one SHA-256 block: 160 steps at 43 bits against 64 rounds at 96 to 128, less the last SHA-256 rounds that a public digest fixes. At degree 10 SHA-256 is the cheaper of the two, since its sums then need no partial sum.
+
+### HMAC-SHA512 (`Relation::Bip32`, `Relation::Bip32Midstate`)
+
+SHA-512 is SHA-256 on 64-bit words with 80 rounds, and the circuit is the same one: every sum is a carry-save tree with a committed output, and a round commits the new `a` and `e` and, below degree 10, one partial sum. HMAC runs four compressions:
+
+```
+h1 = C(IV, key ^ ipad)      h2 = C(h1, data || padding)       inner hash
+g1 = C(IV, key ^ opad)      I  = C(g1, h2 || padding)         outer hash
+```
+
+- The block of `data` is public, so its message schedule is constants and commits nothing. The chaining value is secret, so the rounds cost as usual.
+- Only `I_L`, the first four words of `I`, is checked. `I_R` is the chain code of the child and is not computed.
+- With `Relation::Bip32Midstate` the prover commits `h1` and `g1` as free words and the two key blocks are left out. Nothing then says that `h1` and `g1` come from one key; the relation is "some pair of chaining values takes `data` to `I_L`".
+
+| Committed bits | `dmax = 6` | `dmax = 10` | `dmax = 2` |
+|---|---|---|---|
+| Chain code as the secret | 74 433 | 54 777 | 226 954 |
+| Midstates as the secret | 36 120 | 26 040 | 107 516 |
+
+**Why the parent's key is shown, and why the outer hash alone is not enough.** A thief knows `child`. If `parent` were a free secret outside the hash, any chain code would do: compute `I_L` and set `parent = child - I_L`. The parent must therefore be tied to the HMAC input. For a hardened index it is the input. Otherwise the input is `parent * G`, and tying the two in the circuit is the scalar multiplication of approach 4. Showing `parent` moves that multiplication to the nodes. A thief must then fix `parent` first, which fixes both `data` and the target `child - parent`, and find a chain code (or two chaining values) that hits it: a preimage. For the same reason the circuit cannot start at the outer compression: the inner digest would be a free secret, `data` would not enter, and the thief's choice of `parent` would be free again.
 
 ### The scalar multiplication (`Relation::PrivKey`)
 
@@ -129,7 +171,7 @@ The last point's coordinates must have their top 223 bits not all ones, which ma
 | File | What it holds |
 |---|---|
 | `src/lib.rs` | `Params`, the row layout, `prove` and `verify` |
-| `src/circuit.rs` | SHA-256 and RIPEMD-160 of the key over an abstract constraint backend, with the degree budget and the carry-save adders |
+| `src/circuit.rs` | SHA-256 and RIPEMD-160 of the key over an abstract constraint backend, with the degree budget and the carry-save adders for 32- and 64-bit words |
 | `src/backends.rs` | The three backends: witness, prover (polynomials in `Delta`), verifier (values at `Delta`) |
 | `src/vole.rs` | The GGM tree and vector commitment, leaf expansion with AES, the streamed VOLE conversion |
 | `src/crt.rs` | FAEST v3's CRT tables: the moduli, the lift of `Delta` and the 312 gates of the masks |
@@ -137,6 +179,8 @@ The last point's coordinates must have their top 223 bits not all ones, which ma
 | `src/transcript.rs` | The Fiat-Shamir transcript |
 | `src/proof.rs` | The proof and its packed encoding |
 | `src/gf.rs` | GF(2^128) and GF(2^64) with carry-less multiplication |
+| `src/sha512.rs` | SHA-512: the compression function in the circuit and in the clear |
+| `src/bip32.rs` | The relations on a derived key: the statements, the reference derivation and HMAC-SHA512 in the circuit; [BIP32.md](BIP32.md) compares them. Also the experiment on the master key |
 | `src/ec.rs` | `x * G` on secp256k1: the tables and their offsets, the multiplication modulo `p`, the point addition |
 | `src/pubkey.rs` | The key format, the relations and the hashes outside the circuit |
 
@@ -162,7 +206,7 @@ The settings are those of voleith-minikey. Every one gives a 128-bit `Delta`; th
 
 Apple M5 Max, 18 threads, medians of 11 runs (5 at `tau = 5`, one at `tau = 4`), each setting in its own process. "Vectors" is the parameter `tau`: the number of small VOLEs that `Delta` is split over. Sizes are those of the serialized proof; peak RSS is that of the process.
 
-All four approaches at 7 vectors and degree 6:
+All approaches at 7 vectors and degree 6:
 
 | Approach | Key | Committed bits | Prove | Verify | Proof | Proof, degree 10 |
 |---|---|---|---|---|---|---|
@@ -172,6 +216,10 @@ All four approaches at 7 vectors and degree 6:
 | 2. `SHA256(pk)` | 65 bytes | 15 475 | 22 ms | 18.5 ms | 15.7 KiB | 12.7 KiB |
 | 3. `RIPEMD160(d)` | any | 7 155 | 13.9 ms | 11.4 ms | 8.6 KiB | 7.9 KiB |
 | 4. `RIPEMD160(SHA256(x * G))` | 33 bytes | 732 790 | 1.2 s | 0.77 s | 629 KiB | 463 KiB (265 KiB at degree 24) |
+| 5. BIP32 hop, chain code secret | published | 74 433 | 94.4 ms | 80.2 ms | 66.1 KiB | 49.5 KiB |
+| 5. BIP32 hop, midstates secret | published | 36 120 | 42.0 ms | 35.4 ms | 33.4 KiB | 25.0 KiB |
+| 5. BIP32 hardened hop, chain code and parent secret | published | 78 915 | 101 ms | 86.4 ms | 69.9 KiB | 53.3 KiB |
+| 5. BIP32 hardened hop, midstates and parent secret | published | 40 602 | 48.4 ms | 41.0 ms | 37.2 KiB | 28.8 KiB |
 
 ### Approach 1: `RIPEMD160(SHA256(pk))` (`Relation::Hash160`)
 
@@ -296,7 +344,7 @@ With `dmax = 10` the circuit commits 6 039 bits instead of 7 155 and every proof
 
 ### Approach 4: `RIPEMD160(SHA256(x * G))` from the private key (`Relation::PrivKey`)
 
-The scalar multiplication and both hashes in the circuit; the private key `x` is the secret. Medians of 5 runs (3 at `tau = 5`), after the tables are built: about 0.15 s, once per process, for prover and verifier alike. Compressed key, degree 24 (305 979 committed bits):
+The scalar multiplication and both hashes in the circuit; the private key `x` is the secret. Medians of 5 runs (3 at `tau = 5`, one at `tau = 4`), after the tables are built: about 0.15 s, once per process, for prover and verifier alike. Compressed key, degree 24 (305 979 committed bits):
 
 | Vectors | Leaves per vector | Degree | Prove | Verify | Proof | Peak RSS |
 |---|---|---|---|---|---|---|
@@ -308,8 +356,9 @@ The scalar multiplication and both hashes in the circuit; the private key `x` is
 | **7** | **2^16** | **24** | **1.6 s** | **0.50 s** | **265 KiB** | **50 MiB** |
 | 6 | 2^18 | 24 | 2.2 s | 1.0 s | 228 KiB | 55 MiB |
 | 5 | 2^20 to 2^21 | 24 | 6.2 s | 4.8 s | 190 KiB | 53 MiB |
+| 4 | 2^26 | 24 | 149 s | 147 s | 153 KiB | 53 MiB |
 
-`tau = 4` was not measured: a leaf of this circuit expands to 38 KiB and that setting expands 2^28 of them.
+`tau = 4` is a single run: a leaf of this circuit expands to 38 KiB and that setting expands 2^28 of them.
 
 The degree budget against the proof size, and the cost of the lower budgets:
 
@@ -341,6 +390,93 @@ The window of the tables is a constant, `ec::WINDOW`. Wider windows mean fewer p
 
 The rows for 14 and 16 bits were measured before the last change to the prover's buffers, which took about 10 MiB off the default.
 
+### Approach 5: the last hop of BIP32 (`Relation::Bip32`, `Relation::Bip32Midstate`)
+
+For an output whose public key is known. HMAC-SHA512 in the circuit; the statement shows the private keys of the output and of its parent, and the secret is the parent's chain code. Medians of 11 runs (5 at `tau = 5`, one at `tau = 4`), index 0; a hardened index costs the same (66.1 KiB and 95.9 ms at `tau = 7`). The verify times include rebuilding the HMAC input from the two private keys, a curve multiplication.
+
+The chain code as the secret, four compressions of SHA-512 (`Relation::Bip32`):
+
+| Vectors | Leaves per vector | Degree | Committed bits | Prove | Verify | Proof | Peak RSS |
+|---|---|---|---|---|---|---|---|
+| 22 (no CRT) | 2^5 to 2^6 | 6 | 74 433 | 22.8 ms | 11.4 ms | 204.5 KiB | 9.4 MiB |
+| 16 (`FAST`) | 2^7 to 2^8 | 6 | 74 433 | 25.1 ms | 13.0 ms | 148.4 KiB | 10.3 MiB |
+| 11 (`SMALL`) | 2^10 to 2^11 | 6 | 74 433 | 26.6 ms | 14.1 ms | 102.7 KiB | 12.5 MiB |
+| 10 | 2^11 to 2^12 | 6 | 74 433 | 28.5 ms | 16.0 ms | 93.5 KiB | 12.6 MiB |
+| 8 | 2^14 | 6 | 74 433 | 43.1 ms | 30.1 ms | 75.2 KiB | 13.0 MiB |
+| **7** | **2^16** | **6** | **74 433** | **94.4 ms** | **80.2 ms** | **66.1 KiB** | **13.5 MiB** |
+| 6 | 2^18 | 6 | 74 433 | 270 ms | 255 ms | 56.9 KiB | 13.6 MiB |
+| 5 | 2^20 to 2^21 | 6 | 74 433 | 1.8 s | 1.6 s | 47.8 KiB | 13.6 MiB |
+| 4 | 2^26 | 6 | 74 433 | 55.3 s | 56.1 s | 38.6 KiB | 13.4 MiB |
+| 16, degree 2 | 2^7 to 2^8 | 2 | 226 954 | 42.2 ms | 28.2 ms | 446.0 KiB | 15.4 MiB |
+
+With `dmax = 10` the circuit commits 54 777 bits instead of 74 433:
+
+| Vectors | 22 | 16 | 11 | 10 | 8 | 7 | 6 | 5 | 4 |
+|---|---|---|---|---|---|---|---|---|---|
+| Proof, degree 10 | 153.0 KiB | 110.2 KiB | 76.5 KiB | 69.8 KiB | 56.2 KiB | 49.5 KiB | 42.7 KiB | 36.0 KiB | 29.2 KiB |
+| Prove, degree 10 | 27.8 ms | 29.4 ms | 30.3 ms | 31.6 ms | 40.5 ms | 70.7 ms | 172 ms | 1.1 s | 26.7 s |
+| Verify, degree 10 | 10.6 ms | 11.7 ms | 12.1 ms | 13.5 ms | 22.3 ms | 51.8 ms | 150 ms | 882 ms | 26.3 s |
+
+The two chaining values after the key blocks as the secret, two compressions (`Relation::Bip32Midstate`):
+
+| Vectors | Leaves per vector | Degree | Committed bits | Prove | Verify | Proof | Peak RSS |
+|---|---|---|---|---|---|---|---|
+| 22 (no CRT) | 2^5 to 2^6 | 6 | 36 120 | 11.7 ms | 5.9 ms | 101.7 KiB | 7.7 MiB |
+| 16 (`FAST`) | 2^7 to 2^8 | 6 | 36 120 | 12.9 ms | 6.8 ms | 73.5 KiB | 8.6 MiB |
+| 11 (`SMALL`) | 2^10 to 2^11 | 6 | 36 120 | 13.6 ms | 7.0 ms | 51.2 KiB | 10.9 MiB |
+| 10 | 2^11 to 2^12 | 6 | 36 120 | 14.6 ms | 8.1 ms | 46.8 KiB | 11.0 MiB |
+| 8 | 2^14 | 6 | 36 120 | 20.9 ms | 14.2 ms | 37.8 KiB | 11.2 MiB |
+| **7** | **2^16** | **6** | **36 120** | **42.0 ms** | **35.4 ms** | **33.4 KiB** | **11.9 MiB** |
+| 6 | 2^18 | 6 | 36 120 | 120 ms | 106 ms | 28.9 KiB | 12.1 MiB |
+| 5 | 2^20 to 2^21 | 6 | 36 120 | 705 ms | 611 ms | 24.4 KiB | 12.3 MiB |
+| 4 | 2^26 | 6 | 36 120 | 18.8 s | 18.7 s | 19.9 KiB | 11.8 MiB |
+| 16, degree 2 | 2^7 to 2^8 | 2 | 107 516 | 20.5 ms | 13.6 ms | 212.8 KiB | 11.3 MiB |
+
+With `dmax = 10` the circuit commits 26 040 bits instead of 36 120:
+
+| Vectors | 22 | 16 | 11 | 10 | 8 | 7 | 6 | 5 | 4 |
+|---|---|---|---|---|---|---|---|---|---|
+| Proof, degree 10 | 75.9 KiB | 54.0 KiB | 37.9 KiB | 34.7 KiB | 28.2 KiB | 25.0 KiB | 21.7 KiB | 18.4 KiB | 15.2 KiB |
+| Prove, degree 10 | 13.5 ms | 14.5 ms | 15.2 ms | 16.0 ms | 21.0 ms | 36.9 ms | 98.9 ms | 536 ms | 14.3 s |
+| Verify, degree 10 | 5.3 ms | 5.9 ms | 6.1 ms | 6.9 ms | 11.5 ms | 27.4 ms | 81.7 ms | 460 ms | 13.7 s |
+
+With a hardened index the parent's private key can be a secret of the proof instead (`Relation::Bip32Hardened`, `Relation::Bip32HardenedMidstate`). The message of the inner hash is then secret and the circuit adds `I_L + parent = child` modulo the group order: about 4 500 more committed bits.
+
+| Vectors | 22 | 16 | 11 | 10 | 8 | 7 | 6 | 5 | 4 |
+|---|---|---|---|---|---|---|---|---|---|
+| Proof, chain code, degree 6 | 216.5 KiB | 157.1 KiB | 108.7 KiB | 99.0 KiB | 79.6 KiB | 69.9 KiB | 60.2 KiB | 50.5 KiB | 40.8 KiB |
+| Proof, chain code, degree 10 | 165.0 KiB | 118.9 KiB | 82.5 KiB | 75.2 KiB | 60.6 KiB | 53.3 KiB | 46.0 KiB | 38.7 KiB | 31.4 KiB |
+| Proof, midstates, degree 6 | 113.8 KiB | 82.3 KiB | 57.2 KiB | 52.2 KiB | 42.2 KiB | 37.2 KiB | 32.2 KiB | 27.1 KiB | 22.1 KiB |
+| Proof, midstates, degree 10 | 88.0 KiB | 62.8 KiB | 43.9 KiB | 40.1 KiB | 32.5 KiB | 28.8 KiB | 25.0 KiB | 21.2 KiB | 17.4 KiB |
+| Prove, chain code, degree 6 | 25.4 ms | 28.1 ms | 29.4 ms | 31.5 ms | 46.7 ms | 101 ms | 292 ms | 1.8 s | 59.8 s |
+| Verify, chain code, degree 6 | 12.9 ms | 14.7 ms | 15.6 ms | 17.5 ms | 32.2 ms | 86.4 ms | 274 ms | 1.7 s | 58.9 s |
+| Prove, midstates, degree 6 | 13.4 ms | 14.7 ms | 15.7 ms | 16.4 ms | 24.1 ms | 48.4 ms | 135 ms | 804 ms | 20.4 s |
+| Verify, midstates, degree 6 | 6.8 ms | 7.6 ms | 7.9 ms | 8.9 ms | 16.2 ms | 41.0 ms | 124 ms | 698 ms | 20.2 s |
+
+They commit 78 915 and 40 602 bits at degree 6 (59 246 and 30 509 at degree 10) and peak at 8 to 15 MiB.
+
+### Experiment: the master key from the inner digest (`Relation::MasterDigest`)
+
+Not an approach, only a measurement of one compression of SHA-512. The first step of BIP32 is `I = HMAC-SHA512(key = "Bitcoin seed", seed)` with the master private key `I_L`. The key is a constant, so both key blocks of the HMAC are constants and anyone computes the chaining values after them. If the secret is the inner digest `D = SHA512(key ^ ipad || seed)` rather than the seed, the circuit is the outer compression alone, on the block of `D`, checked against `I_L`. The statement shows the master private key (`prove_master` takes the seed and computes `D`).
+
+| Vectors | 22 | 16 | 11 | 10 | 8 | 7 | 6 | 5 | 4 |
+|---|---|---|---|---|---|---|---|---|---|
+| Proof, degree 6 | 57.0 KiB | 41.2 KiB | 29.0 KiB | 26.6 KiB | 21.6 KiB | 19.2 KiB | 16.7 KiB | 14.3 KiB | 11.8 KiB |
+| Proof, degree 10 | 45.7 KiB | 32.1 KiB | 22.8 KiB | 20.9 KiB | 17.2 KiB | 15.4 KiB | 13.5 KiB | 11.6 KiB | 9.7 KiB |
+| Prove, degree 6 | 6.6 ms | 7.1 ms | 7.6 ms | 8.3 ms | 12.7 ms | 25.9 ms | 77.7 ms | 465 ms | 11.3 s |
+| Verify, degree 6 | 3.4 ms | 3.8 ms | 3.9 ms | 4.6 ms | 8.5 ms | 21.8 ms | 65.9 ms | 369 ms | 11.0 s |
+| Prove, degree 10 | 7.4 ms | 8.0 ms | 8.5 ms | 9.0 ms | 12.4 ms | 23.3 ms | 67.7 ms | 432 ms | 9.3 s |
+| Verify, degree 10 | 2.9 ms | 3.3 ms | 3.5 ms | 4.0 ms | 7.3 ms | 18.0 ms | 54.1 ms | 308 ms | 8.9 s |
+
+It commits 19 565 bits at degree 6 and 14 777 at degree 10 (60 132 at degree 2), and peaks at 6 to 10 MiB. One compression with a secret block is more than half of the two of `Relation::Bip32Midstate` (36 120 and 26 040 bits), because there one of the two blocks is public and its message schedule is free.
+
+What it is and is not:
+
+- It proves knowledge of 64 bytes that the outer hash takes to the master key: a preimage of SHA-512 from a fixed chaining value, truncated to 256 bits. It does not prove knowledge of the seed.
+- `D` gives the whole of `I`, so it is as secret as the master chain code. Nothing may publish it.
+- Unlike the last hop, the outer compression alone is sound here: the chaining value is a constant and the target is fixed, so nothing is left for a forger to choose.
+- No output is paid to the master key. This is the top step of a proof over several hops, from the seed down to an account, which is not in this crate; there it would save one compression.
+
 ### What the numbers say
 
 - **Leaving RIPEMD-160 to the nodes** (approach 2 against 1) saves 38 to 46% of the proof for a compressed key and 26 to 30% for an uncompressed one. The price is the 32-byte digest in the statement and a hash that the verifier computes itself.
@@ -348,6 +484,7 @@ The rows for 14 and 16 bits were measured before the last change to the prover's
 - **An uncompressed key** costs a second SHA-256 block: 40 to 48% more proof in approach 1, and 1.7 to 1.9 times the proof in approach 2.
 - **Degree 10** helps the approaches with SHA-256 most. A RIPEMD-160 step already commits little more than its output at degree 6.
 - **Starting from the private key** (approach 4) costs about 20 to 40 times the proof of approach 1 and about a second and a half to prove: 265 KiB at `tau = 7` and degree 24, of which the two hashes are about 4%. Nearly all of it is the 63 multiplications modulo `p` of the 21 point additions. Its memory is tens of MiB: the VOLE rows of the committed bits, the per-thread partial sums and 6 MiB of tables.
+- **A published key** (approach 5) is still covered, for 25 to 66 KiB at `tau = 7`. One HMAC-SHA512 is 36 000 to 74 000 committed bits, against 7 300 for a block of SHA-256: SHA-512 has 80 rounds on 64-bit words and HMAC runs its compression four times. Taking the midstates as the secret halves it. That is a tenth to a quarter of proving the scalar multiplication, which this statement leaves to the nodes.
 - **Memory** does not grow with the vectors: the tree is walked depth-first and never stored.
 - Times at `tau <= 6` vary from run to run, because the number of grinding hashes does. Below `tau = 5` the vectors grow fast: `tau = 4` expands 2^28 leaves.
 
@@ -358,8 +495,11 @@ cargo run --release --bin bench -- 11 hash160 compressed       # one relation, o
 cargo run --release --bin bench -- 11 sha256 16,6 7,10         # tau,dmax[,w_grind[,t_open]]
 cargo run --release --bin bench -- 11 ripemd160                # the digest as the secret
 cargo run --release --bin bench -- 5 privkey 7,24 16,24        # from the private key; only when asked for
+cargo run --release --bin bench -- 11 bip32 bip32-midstate     # a derived key; add `hardened` for a hardened index
+cargo run --release --bin bench -- 11 bip32-hardened bip32-hardened-midstate   # hardened, parent key secret
+cargo run --release --bin bench -- 11 master-digest            # the experiment on the master key; only when asked for
 cargo run --release --bin bench -- 5 5,6                       # tau = 5
-cargo run --release --bin bench -- 1 4,6                       # tau = 4: 6 to 13 s a proof
+cargo run --release --bin bench -- 1 4,6                       # tau = 4: 6 to 13 s a proof for the hashes, up to a minute for a derived key, 2.5 minutes from the private key
 RAYON_NUM_THREADS=1 cargo run --release --bin bench -- 11
 ```
 
@@ -383,6 +523,14 @@ RAYON_NUM_THREADS=1 cargo run --release --bin bench -- 11
   - the VOLE check now hashes up to 733 K elements, far beyond the 2^12 of FAEST v3's proof, so the estimate of the consistency error above gets worse by the same scaling; it was not rederived;
   - a negligible share of valid keys has no proof (see the special cases);
   - it gives nothing against an attacker who can compute discrete logarithms and has seen the public key: such an attacker knows `x`. What it adds is that the public key alone no longer spends, and that the key behind the hash is a point of the curve.
+- **The relations on a derived key publish the private key of the output.** They are for a time when a signature with that key no longer spends. Before that, such a statement gives the coins away, and with a public parent key it can give away the whole branch to whoever holds an xpub above it. See [BIP32.md](BIP32.md).
+- **The relations on a derived key assume things about the wallet and about SHA-512.**
+  - The secret is the parent's chain code. Anyone who has the parent's extended public key has it. Wallets hand extended public keys to watch-only software, hardware-wallet companions and servers; an output derived below such a key is not protected by this proof. A proof that starts one or more hops higher, above the exported key, is not implemented.
+  - With `Relation::Bip32` and `Relation::Bip32Midstate` the statement shows `parent`. Every spend from the same parent shows the same value, so they can be linked, and `child - parent` is public for each. This does not help to derive the other children, which needs the chain code.
+  - A child derived with BIP32 from a known `parent` under a chain code of the attacker's choice is a different key: forging means finding a chain code with `HMAC(c, data)_L = child - parent`, a preimage of 256 bits of HMAC-SHA512. Against Grover that is about 2^128.
+  - `Relation::Bip32Midstate` rests on more than HMAC. The two chaining values are free, so the attacker's problem is to find a chaining value `g` with `C(g, m)_L = t` for a block `m` it partly controls: preimage resistance of the SHA-512 compression function with a chaining value of the attacker's choice, truncated to 256 bits. No attack is known, but it is not the assumption that HMAC is built on. `Relation::Bip32` needs only that HMAC-SHA512 is hard to invert in its key.
+  - The proof says nothing about where `parent` and the chain code come from. A wallet that does not use BIP32, or a key imported from elsewhere, has no such proof.
+  - Like the others it is new and unreviewed; the reference is test vector 1 of BIP32 and the `sha2` crate.
 - **Linear in the circuit.** Proof size and verifier time grow with the circuit. Two hash functions over one to three blocks fit well. The curve multiplication fits badly: 265 KiB and half a second to verify, where a succinct proof system would be a better match.
 
 ## License

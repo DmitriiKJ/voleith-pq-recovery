@@ -89,7 +89,7 @@ impl Proof {
     /// Decodes a proof for the given parameters and statement. `None` if the encoding is
     /// malformed or has the wrong length. Decoding does not verify the proof.
     pub fn from_bytes(p: &Params, st: &Statement, bytes: &[u8]) -> Option<Proof> {
-        if !p.is_valid() || !pubkey::is_valid_statement_len(st.target.relation(), st.pk_len) {
+        if !p.is_valid() || !pubkey::is_valid_statement(&st.target, st.pk_len) {
             return None;
         }
         let lay = layout(p, st.pk_len, &st.target);

@@ -1,6 +1,7 @@
 //! VOLE-in-the-head zero-knowledge proofs of knowledge of a secp256k1 public key behind a hash:
 //! `RIPEMD160(SHA256(pk)) = h`, `SHA256(pk) = h`, or `RIPEMD160(d) = h` for the digest `d` of the key; and of
-//! knowledge of the private key behind it: `RIPEMD160(SHA256(x * G)) = h` ([`prove_privkey`]).
+//! knowledge of the private key behind it: `RIPEMD160(SHA256(x * G)) = h` ([`prove_privkey`]). For a key that is
+//! already public: knowledge of the chain code that derived it with BIP32 ([`prove_bip32`]).
 //!
 //! Pipeline: one GGM tree -> tau all-but-one vector commitments -> VOLE q = v + u*Delta over
 //! GF(2^128) -> VOLE consistency check (universal hash) -> QuickSilver-style batched
@@ -24,6 +25,7 @@
 
 #[doc(hidden)]
 pub mod backends;
+pub mod bip32;
 #[doc(hidden)]
 pub mod circuit;
 #[doc(hidden)]
@@ -33,6 +35,7 @@ pub mod ec;
 pub mod gf;
 mod proof;
 pub mod pubkey;
+pub mod sha512;
 mod transcript;
 #[doc(hidden)]
 pub mod vole;
@@ -315,6 +318,7 @@ fn constraint_sums<const N: usize>(p: &Params, w: &[bool], v: &[u128], r: Coeffs
 pub fn prove(p: &Params, relation: Relation, pk: &[u8], msg: &[u8; 32]) -> Result<(Statement, Proof), Error> {
     assert!(p.is_valid(), "unsupported parameters {p:?}");
     assert!(relation != Relation::PrivKey, "a proof from the private key is made by prove_privkey");
+    assert!(matches!(relation, Relation::Hash160 | Relation::Sha256 | Relation::Ripemd160), "a proof for a derived key is made by prove_bip32");
     pubkey::check_format(pk)?;
     let target = Target::of(relation, pk);
     let (wit, len) = pubkey::witness_of(relation, pk);
@@ -337,6 +341,54 @@ pub fn prove_privkey(p: &Params, sk: &[u8; 32], compressed: bool, msg: &[u8; 32]
     assert!(ok, "the circuit disagrees with the reference public key");
     let st = Statement { target, msg: *msg, pk_len: pk.len() };
     Ok((st, prove_with(p, sk, pk.len(), &target, msg, w, nc)))
+}
+
+/// Proves in zero knowledge that the prover knows the chain code under which BIP32 derives a child key from the
+/// private key `parent` at `index`, bound to `msg`. With [`Relation::Bip32`] or [`Relation::Bip32Midstate`] the
+/// statement shows the private keys of the child and of the parent. With [`Relation::Bip32Hardened`] or
+/// [`Relation::Bip32HardenedMidstate`], for a hardened index only, the parent's key is a secret of the proof and
+/// the statement shows the child's key alone. All are for outputs whose public key is already known. See [`bip32`].
+///
+/// Fails if `parent` is not a valid private key, BIP32 has no child at this index, or a hardened relation is
+/// given an index that is not hardened.
+/// Panics if `p` is not [valid](Params::is_valid).
+pub fn prove_bip32(p: &Params, relation: Relation, parent: &[u8; 32], chain_code: &[u8; 32], index: u32, msg: &[u8; 32]) -> Result<(Statement, Proof), Error> {
+    assert!(p.is_valid(), "unsupported parameters {p:?}");
+    assert!(relation != Relation::MasterDigest, "the experiment on the master key is made by prove_master");
+    let hardened = matches!(relation, Relation::Bip32Hardened | Relation::Bip32HardenedMidstate);
+    if hardened && index < bip32::HARDENED {
+        return Err(Error::NotHardened);
+    }
+    let (child, _) = bip32::ckd_priv(parent, chain_code, index).ok_or(Error::BadPrivateKey)?;
+    let (target, wit) = if hardened {
+        (bip32::HardenedKey { child, index }.target(relation), bip32::hardened_witness_of(relation, parent, chain_code))
+    } else {
+        (bip32::ChildKey { child, parent: *parent, index }.target(relation), bip32::witness_of(relation, chain_code))
+    };
+    if !pubkey::is_valid_statement(&target, 0) {
+        return Err(Error::BadPrivateKey);
+    }
+    let (w, nc, ok) = witness(p, &wit, 0, &target);
+    assert!(ok, "the circuit disagrees with the reference HMAC");
+    Ok((Statement { target, msg: *msg, pk_len: 0 }, prove_with(p, &wit, 0, &target, msg, w, nc)))
+}
+
+/// An experiment: proves knowledge of the inner digest of `HMAC-SHA512("Bitcoin seed", seed)`, 64 bytes that the
+/// outer hash takes to the master private key of the statement, bound to `msg`: [`Relation::MasterDigest`]. One
+/// compression of SHA-512 is in the circuit. It is not a proof of knowledge of the seed. See [`bip32`].
+///
+/// Fails if the seed gives no master key (BIP32 leaves out zero and values not below the group order).
+/// Panics if `p` is not [valid](Params::is_valid).
+pub fn prove_master(p: &Params, seed: &[u8], msg: &[u8; 32]) -> Result<(Statement, Proof), Error> {
+    assert!(p.is_valid(), "unsupported parameters {p:?}");
+    let wit = bip32::master_digest(seed);
+    let target = Target::MasterDigest(bip32::master_from_digest(&wit).0);
+    if !pubkey::is_valid_statement(&target, 0) {
+        return Err(Error::BadPrivateKey);
+    }
+    let (w, nc, ok) = witness(p, &wit, 0, &target);
+    assert!(ok, "the circuit disagrees with the reference HMAC");
+    Ok((Statement { target, msg: *msg, pk_len: 0 }, prove_with(p, &wit, 0, &target, msg, w, nc)))
 }
 
 /// Runs the prover on an arbitrary assignment of the committed bits, satisfying or not; `wit` and `len` are those
@@ -521,7 +573,7 @@ fn prove_with(p: &Params, pk: &[u8], len: usize, target: &Target, msg: &[u8; 32]
 
 /// Verifies a proof of the statement under the parameters `p`.
 pub fn verify(p: &Params, st: &Statement, pf: &Proof) -> bool {
-    if !p.is_valid() || !pubkey::is_valid_statement_len(st.target.relation(), st.pk_len) {
+    if !p.is_valid() || !pubkey::is_valid_statement(&st.target, st.pk_len) {
         return false;
     }
     let (target, msg, len) = (&st.target, &st.msg, st.pk_len);
